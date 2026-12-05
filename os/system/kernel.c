@@ -1,6 +1,7 @@
 #include <console.h>
 #include <cpu.h>
 #include <random.h>
+#include <sound.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys.h>
@@ -163,6 +164,18 @@ int pci_describe(char *buf, int size)
 void random_pool(uint32_t *out, int words)
 {
     syscall2(SYS_RANDOM, (uint32_t)out, words);
+}
+
+/* ---- sound ---- */
+
+bool sound_present(void)
+{
+    return syscall0(SYS_SOUND_INFO) != 0;
+}
+
+void sound_chime(int which)
+{
+    syscall1(SYS_SOUND_CHIME, which);
 }
 
 /* ---- giving up ---- */

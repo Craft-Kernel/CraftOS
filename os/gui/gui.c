@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include <sound.h>
 
 /*
  * the windows themselves: their frames, title bars and buttons, stacking
@@ -574,6 +575,7 @@ bool gui_start(void)
     gui_close_start_menu();
     gui_hold = HOLD_NONE;
     gui_open(&gui_welcome_window);
+    sound_chime(CHIME_DESKTOP);
 
     gui_run();
 

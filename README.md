@@ -67,7 +67,7 @@ everything you see and use, and it can only reach the kernel through system call
 | Booting, the GDT, TSS and interrupts | The shell and all its commands |
 | Paging: memory below 32 MiB is the kernel's, and ring 3 can't touch it | The desktop, its windows and every app |
 | The scheduler, for kernel threads and CraftOS's threads | The RAM disk and the folder layout |
-| Drivers: timer, keyboard, mouse, clock, PCI, the network card, screen modes, power | Drawing, fonts and pictures |
+| Drivers: timer, keyboard, mouse, clock, PCI, the network card, the SB16 sound card, screen modes, power | Drawing, fonts and pictures |
 | The network stack, from Ethernet up to TCP, DHCP and DNS | HTTP |
 | System calls (`int 0x80`) and loading CraftOS | Its own heap, in its own memory |
 
@@ -185,6 +185,15 @@ The list of system calls, and everything else both sides have to agree on, is in
   PANIC!" and the reason, plus the registers for a CPU exception, then the CPU halts. If the
   desktop was up, it switches back to text mode first. Only a fault in the kernel itself
   gets here now; when CraftOS crashes, the kernel restarts it instead
+
+## Sound
+
+The kernel drives a Sound Blaster 16 (`kernel/drivers/sb16.c`), and CraftOS plays three soft
+chimes on it: one when it starts, one when the desktop opens, and one when a dialog pops up.
+Each is a few bell-like notes mixed by the driver itself, played in the background so nothing
+waits for them. `make run` gives QEMU the card through PulseAudio, which WSLg has; use
+`make run AUDIO=sdl` or `AUDIO=none` if that doesn't work for you. Without a card, boot says so
+and everything stays quiet.
 
 ## The network
 
@@ -389,7 +398,3 @@ AI was used in the following:
 
 - commenting - im lazy
 - README writing - im also lazy
-
-## Craft Achievements
-
-- @macbookneohype - ran CraftOS on an ARM Chromebook (ChromeOS).

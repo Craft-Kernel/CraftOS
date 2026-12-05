@@ -6,6 +6,7 @@
 #include <os.h>
 #include <pci.h>
 #include <random.h>
+#include <sb16.h>
 #include <screen.h>
 #include <string.h>
 #include <task.h>
@@ -328,6 +329,9 @@ void syscall_handler(struct regs *r)
     case SYS_TCP_WRITE:       ret = tcp_write_call(a, (const void *)b, c); break;
     case SYS_TCP_READ:        ret = tcp_read_call(a, (void *)b, c); break;
     case SYS_TCP_CLOSE:       tcp_close(a); ret = 0; break;
+
+    case SYS_SOUND_INFO:      ret = sb16_present(); break;
+    case SYS_SOUND_CHIME:     sb16_chime(a); ret = 0; break;
 
     case SYS_OS_FAIL:         os_fail_call((const char *)a);
     }

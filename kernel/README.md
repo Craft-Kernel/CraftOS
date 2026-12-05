@@ -8,7 +8,7 @@ fits together".
 | Folder | What's in it |
 | --- | --- |
 | [`core/`](core) | Booting, interrupts, paging, tasks, system calls, and starting CraftOS |
-| [`drivers/`](drivers) | The keyboard, mouse, PCI bus, clock and network card |
+| [`drivers/`](drivers) | The keyboard, mouse, PCI bus, clock, network card and sound card |
 | [`net/`](net) | The network stack, from Ethernet up to TCP |
 | [`include/`](include) | The kernel's headers (CraftOS never sees these) |
 | `linker.ld` | Places the kernel at 1 MiB |

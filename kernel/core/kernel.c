@@ -3,6 +3,7 @@
 #include <net.h>
 #include <os.h>
 #include <heap.h>
+#include <sb16.h>
 #include <string.h>
 #include <task.h>
 #include <version.h>
@@ -96,6 +97,11 @@ void kernel_main(uint32_t magic, struct multiboot_info *mbi)
 
     __asm__ volatile("sti");
     ok("Interrupts enabled");
+
+    if (sb16_init())
+        ok("SB16 sound card");
+    else
+        fail_line("No sound card; no chimes (QEMU: -device sb16)");
 
     /*
      * the network needs interrupts working, so it comes up last. dhcp waits a

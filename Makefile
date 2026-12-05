@@ -14,6 +14,9 @@
 CC      := gcc
 LD      := ld
 QEMU    := qemu-system-i386
+# where qemu's sb16 plays its sound. pa is pulseaudio, which wslg has; try
+# `make run AUDIO=sdl` (or alsa, or none) if that doesn't work for you.
+AUDIO   ?= pa
 
 BASE_CFLAGS := -m32 -march=i686 -std=gnu11 -O2 -g -Wall -Wextra \
                -ffreestanding -fno-pic -fno-pie -fno-stack-protector \
@@ -94,7 +97,8 @@ build:
 # to this terminal over serial. the rtc runs on local time so the taskbar
 # clock matches yours.
 run: $(KERNEL)
-	$(QEMU) -m 256M -kernel $(KERNEL) -serial stdio -rtc base=localtime -nic user,model=rtl8139
+	$(QEMU) -m 256M -kernel $(KERNEL) -serial stdio -rtc base=localtime -nic user,model=rtl8139 \
+	        -audiodev $(AUDIO),id=snd0 -device sb16,audiodev=snd0
 
 clean:
 	rm -rf build

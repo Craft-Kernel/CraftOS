@@ -7,7 +7,7 @@ sees them.
 
 | Folder | Headers |
 | --- | --- |
-| `system/` | `sys.h` (making system calls), `cpu.h` (the clock, keyboard, mouse, power), `task.h`, `io.h` (`irq_save`, which in CraftOS just asks not to be swapped out), `console.h`, `random.h`, `programs.h` |
+| `system/` | `sys.h` (making system calls), `cpu.h` (the clock, keyboard, mouse, power), `task.h`, `io.h` (`irq_save`, which in CraftOS just asks not to be swapped out), `console.h`, `random.h`, `programs.h`, `sound.h` (the chimes) |
 | `fs/` | `fs.h`, `sysfiles.h`, `trash.h` |
 | `net/` | `net.h` (the kernel's network calls), `http.h` |
 | `graphics/` | `gfx.h`, `font.h`, `image.h` |

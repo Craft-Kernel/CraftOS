@@ -10,3 +10,4 @@ calls. (Switching the graphics card's mode is in [`core/screen.c`](../core/scree
 | `pci.c`      | Scanning the PCI bus for devices |
 | `rtc.c`      | The CMOS real-time clock |
 | `rtl8139.c`  | The RTL8139 network card |
+| `sb16.c`     | The Sound Blaster 16: 16-bit sound through ISA DMA, and the boot, desktop and dialog chimes |

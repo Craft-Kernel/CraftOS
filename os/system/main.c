@@ -3,6 +3,7 @@
 #include <fs.h>
 #include <heap.h>
 #include <shell.h>
+#include <sound.h>
 #include <string.h>
 #include <sys.h>
 #include <sysfiles.h>
@@ -95,6 +96,7 @@ void os_main(void)
     sysfiles_init(m.total_kib);
     shell_install();
     ok("RAM disk with the CraftOS layout");
+    sound_chime(CHIME_BOOT);
 
     char line[64];
     ksnprintf(line, sizeof(line), "%s %s ready", OS_NAME, OS_VERSION);

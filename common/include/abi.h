@@ -201,6 +201,10 @@ enum {
     SYS_TCP_READ,           /* (s, buf, max) */
     SYS_TCP_CLOSE,          /* (s) */
 
+    /* the sb16 sound card */
+    SYS_SOUND_INFO,         /* () -> 1 if there's a card, 0 if not */
+    SYS_SOUND_CHIME,        /* (CHIME_BOOT, CHIME_DESKTOP or CHIME_DIALOG) plays in the background */
+
     /* when craftos can't go on */
     SYS_OS_FAIL,            /* (reason) the kernel starts craftos again */
 
@@ -208,3 +212,5 @@ enum {
 };
 
 enum { POWER_OFF, POWER_RESTART };
+
+enum { CHIME_BOOT, CHIME_DESKTOP, CHIME_DIALOG };
