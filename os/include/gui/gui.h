@@ -1,9 +1,10 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <gfx.h>
 
 #define TASKBAR_H 40
-#define DESK_H    (480 - TASKBAR_H)
+#define DESK_H    (GFX_HEIGHT - TASKBAR_H)
 #define TITLE_H   22
 
 /*
@@ -123,6 +124,9 @@ void gui_poke(void);
 /* opens a window if it's closed or minimized, and brings it to the front. */
 void gui_open(struct window *win);
 void gui_close(struct window *win);
+
+/* the window that gets the keyboard right now, or 0 if there isn't one */
+struct window *gui_focused(void);
 
 void gui_shut_down(void) __attribute__((noreturn));
 

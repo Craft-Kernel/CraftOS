@@ -1,7 +1,4 @@
-#include <fs.h>
-#include <heap.h>
-#include <shell.h>
-#include <string.h>
+#include "commands.h"
 
 /*
  * the command history. every line the shell runs gets added to the end of

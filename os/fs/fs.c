@@ -1,29 +1,29 @@
 #include <fs.h>
 #include <heap.h>
+#include <io.h>
 #include <string.h>
-#include <task.h>
-
-static struct fs_node nodes[FS_MAX_NODES];
-static uint32_t next_id = 1;
 
 /*
  * AI Contribution (Bug Fix): the ram disk had no locking, but two threads use
  * it at once: the desktop, and a wget running as a background job. either
- * could be switched out halfway through a change, and the other would find
- * the table half done (two files given the same slot, or a file read out of a
- * buffer that had just been freed). every function below that touches the
- * table now starts with FS_LOCK, which switches preemption off until the
- * function returns, however it returns (that's the cleanup attribute's job).
+ * could be swapped out halfway through a change, and the other would find the
+ * table half done (two files given the
+ * same slot, or a file read out of a buffer that had just been freed). every
+ * function below that touches the table now starts with FS_LOCK, which asks
+ * not to be swapped out (irq_save) until the function returns, however it
+ * returns (that's the cleanup attribute's job). interrupts still happen, so
+ * the clock, keyboard and network carry on.
  */
-static void fs_unlock(int *unused)
+static void fs_unlock(uint32_t *flags)
 {
-    (void)unused;
-    task_preempt_on();
+    irq_restore(*flags);
 }
 
 #define FS_LOCK() \
-    task_preempt_off(); \
-    int fs_lock_ __attribute__((cleanup(fs_unlock), unused)) = 0
+    uint32_t fs_lock_ __attribute__((cleanup(fs_unlock), unused)) = irq_save()
+
+static struct fs_node nodes[FS_MAX_NODES];
+static uint32_t next_id = 1;
 
 const char *fs_error(int err)
 {
