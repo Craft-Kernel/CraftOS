@@ -1,5 +1,6 @@
 #include <console.h>
 #include <cpu.h>
+#include <abi.h>
 #include <io.h>
 #include <sb16.h>
 #include <task.h>
@@ -84,7 +85,7 @@ static void sb16_irq(struct regs *r)
     (void)r;
     inb(SB_ACK16);
     sb_done = 1;
-    pic_send_eoi(5);
+    /* no eoi here: the kernel's irq code sends it for every handler */
 }
 
 static void dma_setup(uint32_t samples)
@@ -124,6 +125,15 @@ static void sb16_finish(void)
     sb_pending = 0;
 }
 
+/* stops a chime that's still going, so a new one can start straight away
+   instead of the desktop waiting on the last one */
+static void sb16_stop(void)
+{
+    if (sb_pending && !sb_done)
+        dsp_write(0xD5);   /* pause 16-bit dma */
+    sb_pending = 0;
+}
+
 static void sb16_play(uint32_t samples, int wait)
 {
     if (samples == 0 || samples > MAX_SAMPLES)
@@ -159,6 +169,10 @@ static void sb16_play(uint32_t samples, int wait)
 int sb16_init(void)
 {
     build_sine_table();
+
+    /* isa dma can only reach the first 16 mib, so the buffer has to sit below it */
+    if ((uint32_t)audio_buf + sizeof(audio_buf) > 0x1000000)
+        return 0;
 
     /* no card answered the reset, so leave it alone instead of waiting on it forever */
     if (!dsp_reset())
@@ -222,7 +236,7 @@ static void play_chime(const struct chime_note *notes, int count, uint32_t lengt
 {
     if (!sb_present)
         return;
-    sb16_finish();
+    sb16_stop();
 
     uint32_t samples = SAMPLE_RATE * length_ms / 1000;
     if (samples > MAX_SAMPLES)
@@ -287,4 +301,20 @@ void sb16_chime_ui(void)
         { 1047, 330, 320, 52 },
     };
     play_chime(notes, 4, 1000);
+}
+
+int sb16_present(void)
+{
+    return sb_present;
+}
+
+/* craftos asks for a chime by number (see abi.h) */
+void sb16_chime(int which)
+{
+    if (which == CHIME_BOOT)
+        sb16_chime_text();
+    else if (which == CHIME_DESKTOP)
+        sb16_chime_ui();
+    else if (which == CHIME_DIALOG)
+        sb16_chime_dialog();
 }
