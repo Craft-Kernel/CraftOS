@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """convert a png into a cimg, the image format craftos loads.
 
-    python tools/img2cimg.py in.png out.cimg --size 640x480 --fit cover --format rgb
-    python tools/img2cimg.py logo.png logo.cimg --size 32x32 --trim
+    python tools/assets/img2cimg.py in.png out.cimg --size 640x480 --fit cover --format rgb
+    python tools/assets/img2cimg.py logo.png logo.cimg --size 32x32 --trim
 
 only the python standard library is used, so this decodes the png itself.
 it handles the common kind: 8 bits per channel, rgb or rgba, not
