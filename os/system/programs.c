@@ -17,20 +17,18 @@
  */
 static void spin_main(void)
 {
-    struct task *self = task_current();
     uint32_t rounds = 0;
     for (;;) {
         for (volatile int i = 0; i < 100000; i++)
             ;
         rounds++;
-        ksnprintf(self->info, sizeof(self->info), "%u00k loops", rounds);
+        task_set_info("%u00k loops", rounds);
     }
 }
 
 /* primes checks every number in turn by trying to divide it, forever. */
 static void primes_main(void)
 {
-    struct task *self = task_current();
     uint32_t found = 0;
     for (uint32_t n = 2;; n++) {
         bool prime = true;
@@ -42,7 +40,7 @@ static void primes_main(void)
         }
         if (prime) {
             found++;
-            ksnprintf(self->info, sizeof(self->info), "%u found, latest %u", found, n);
+            task_set_info("%u found, latest %u", found, n);
         }
     }
 }
@@ -55,7 +53,6 @@ static void primes_main(void)
  */
 static void ticker_main(void)
 {
-    struct task *self = task_current();
     for (uint32_t count = 1;; count++) {
         task_sleep(timer_hz());
 
@@ -74,7 +71,7 @@ static void ticker_main(void)
         }
         irq_restore(flags);
 
-        ksnprintf(self->info, sizeof(self->info), "%u ticks, see /tmp/ticker.log", count);
+        task_set_info("%u ticks, see /tmp/ticker.log", count);
     }
 }
 
