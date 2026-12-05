@@ -2,7 +2,9 @@
 #include <heap.h>
 #include <http.h>
 #include <net.h>
+#include <io.h>
 #include <string.h>
+#include <sys.h>
 #include <task.h>
 
 /*
@@ -322,6 +324,51 @@ static void conn_close(struct conn *c)
     tcp_close(c->sock);
 }
 
+/*
+ * AI Contribution (Bug Fix): the buffer each fetch is filling. it only lived
+ * in fetch_once's locals, so a task killed partway through a download lost it
+ * for good. it's written down here too, one record per task, since two wgets
+ * can be fetching at once. the next fetch frees whatever a dead task left
+ * behind. the kernel has already
+ * closed a dead task's socket, so only the memory is freed, never the socket.
+ *
+ * the records are only touched with swapping off (irq_save), and the pointer
+ * is written down in the same breath it's allocated, so a kill can never
+ * land in between.
+ */
+#define IN_FLIGHT 8
+
+static struct {
+    int pid;
+    char *buf;
+} in_flight[IN_FLIGHT];
+
+static int in_flight_claim(void)
+{
+    int me = syscall0(SYS_TASK_SELF), slot = -1;
+    uint32_t flags = irq_save();
+    for (int i = 0; i < IN_FLIGHT; i++) {
+        if (in_flight[i].pid && in_flight[i].pid != me && !task_alive(in_flight[i].pid)) {
+            kfree(in_flight[i].buf);
+            in_flight[i].pid = 0;
+        }
+        if (!in_flight[i].pid && slot < 0)
+            slot = i;
+    }
+    if (slot >= 0) {
+        in_flight[slot].pid = me;
+        in_flight[slot].buf = 0;
+    }
+    irq_restore(flags);
+    return slot;
+}
+
+static void in_flight_done(int slot)
+{
+    if (slot >= 0)
+        in_flight[slot].pid = 0;
+}
+
 /* one request and its whole answer, without following any redirects. */
 static int fetch_once(const struct url *u, struct http_result *res, char *location, void (*progress)(const char *))
 {
@@ -334,11 +381,12 @@ static int fetch_once(const struct url *u, struct http_result *res, char *locati
         return fail(res, err, msg);
     }
 
-    static char *in_flight;
     struct conn c = { -1 };
+    int fl = in_flight_claim();    /* AI Contribution (Bug Fix) */
     say(progress, "Connecting to %s...", u->host);
     c.sock = tcp_connect(ip, u->port, 6 * timer_hz());
     if (c.sock < 0) {
+        in_flight_done(fl);
         char msg[160];
         ksnprintf(msg, sizeof(msg), "Couldn't connect to %s: %s.", u->host, net_error(c.sock));
         return fail(res, c.sock, msg);
@@ -348,7 +396,7 @@ static int fetch_once(const struct url *u, struct http_result *res, char *locati
     int rlen = ksnprintf(req, sizeof(req),
                          "GET %s HTTP/1.1\r\n"
                          "Host: %s\r\n"
-                         "User-Agent: CraftOS (Craft Release 2)\r\n"
+                         "User-Agent: CraftOS (Craft Release 3)\r\n"
                          "Accept: */*\r\n"
                          "Accept-Encoding: identity\r\n"
                          "Connection: close\r\n\r\n",
@@ -356,29 +404,33 @@ static int fetch_once(const struct url *u, struct http_result *res, char *locati
     err = conn_write(&c, req, rlen);
     if (err < 0) {
         conn_close(&c);
+        in_flight_done(fl);
         return fail(res, err, 0);
     }
 
     say(progress, "Waiting for %s...", u->host);
     int cap = 32768, len = 0, header_end = -1, content_length = -1;
-    /*
-     * AI Contribution (Bug Fix): the buffer being filled is also kept in
-     * in_flight, so if the task fetching it gets killed partway, the next
-     * fetch can free it instead of it being lost for good
-     */
-    kfree(in_flight);
-    char *buf = in_flight = kmalloc(cap + 1);
+    uint32_t flags = irq_save();
+    char *buf = kmalloc(cap + 1);
+    if (fl >= 0)
+        in_flight[fl].buf = buf;
+    irq_restore(flags);
     if (!buf) {
         conn_close(&c);
+        in_flight_done(fl);
         return fail(res, NET_ERR_FULL, "Out of memory.");
     }
     uint32_t last_data = timer_ticks();
     for (;;) {
         if (len + 4096 > cap) {
+            flags = irq_save();
             char *bigger = krealloc(buf, cap * 2 + 1);
+            if (bigger && fl >= 0)
+                in_flight[fl].buf = bigger;
+            irq_restore(flags);
             if (!bigger)
                 break;
-            buf = in_flight = bigger;
+            buf = bigger;
             cap *= 2;
         }
         int n = conn_read(&c, buf + len, cap - len);
@@ -416,7 +468,7 @@ static int fetch_once(const struct url *u, struct http_result *res, char *locati
         task_sleep(1);
     }
     conn_close(&c);
-    in_flight = 0;
+    in_flight_done(fl);
 
     if (header_end < 0) {
         kfree(buf);

@@ -425,3 +425,14 @@ void tcp_drop_task(int pid)
         kfree(rx);
     }
 }
+
+/*
+ * craftos has stopped, so nobody's left to close its connections. this says
+ * goodbye on all of them, so a fresh craftos starts with every socket free.
+ */
+void tcp_close_all(void)
+{
+    for (int n = 0; n < SOCKETS; n++)
+        if (socks[n].used)
+            tcp_close(n);
+}

@@ -3,10 +3,13 @@
 #include <string.h>
 
 /*
- * the kernel heap: all the memory from the end of the kernel up to the top of
- * ram, cut into blocks that sit one after another. every block starts with a
- * small 16 byte header saying how big it is (header included) and whether
- * it's in use, so you can walk from the first block through all of them.
+ * a heap: one big stretch of memory, cut into blocks that sit one after
+ * another. the kernel and craftos each have one of their own, built from this
+ * same code: the kernel's fills the space between the end of the kernel and
+ * 32 mib, and craftos's fills its own memory above that. every block starts
+ * with a small 16 byte header saying how big it is (header included) and
+ * whether it's in use, so you can walk from the first block through all of
+ * them.
  *
  * kmalloc takes the first free block that's big enough, and if there's a lot
  * left over it splits that off into a new free block. kfree just marks a
@@ -26,8 +29,6 @@ struct block {
 #define HEADER    sizeof(struct block)
 #define MIN_SPLIT (HEADER + 32)
 
-extern char kernel_end[];
-
 static struct block *first;
 static uintptr_t limit;
 static size_t in_use;
@@ -38,12 +39,12 @@ static struct block *after(struct block *b)
     return (uintptr_t)n < limit ? n : 0;
 }
 
-void heap_init(uint32_t mem_upper_kib)
+void heap_init(uintptr_t start, uintptr_t end)
 {
-    first = (struct block *)(((uintptr_t)kernel_end + 15) & ~(uintptr_t)15);
-    limit = (0x100000 + (uintptr_t)mem_upper_kib * 1024) & ~(uintptr_t)15;
+    first = (struct block *)((start + 15) & ~(uintptr_t)15);
+    limit = end & ~(uintptr_t)15;
     /*
-     * AI Contribution (Bug Fix): if the kernel ends past where the ram does,
+     * AI Contribution (Bug Fix): if there's no room between start and end,
      * the heap is left empty, instead of a size that wrapped round to nearly
      * 4 gib
      */

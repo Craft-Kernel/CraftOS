@@ -52,6 +52,19 @@ static void serial_putc(char c)
 }
 
 /*
+ * writes straight to the serial port and leaves the screen alone, for logging
+ * things while the desktop is up.
+ */
+void serial_write(const char *s, int len)
+{
+    for (int i = 0; i < len; i++) {
+        if (s[i] == '\n')
+            serial_putc('\r');
+        serial_putc(s[i]);
+    }
+}
+
+/*
  * vga text mode: the screen is an 80 by 25 grid in memory at 0xb8000, two
  * bytes per cell (the character, then its colours). the blinking cursor is
  * moved by the video card's crt controller, through ports 0x3d4 and 0x3d5.

@@ -16,6 +16,7 @@ void console_clear(void);
 void console_set_color(enum vga_color fg, enum vga_color bg);
 void console_putc(char c);
 void console_write(const char *s);
+void serial_write(const char *s, int len);
 
 void kprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

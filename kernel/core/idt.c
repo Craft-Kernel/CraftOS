@@ -1,7 +1,9 @@
 #include <console.h>
 #include <cpu.h>
-#include <gfx.h>
+#include <os.h>
+#include <screen.h>
 #include <io.h>
+#include <random.h>
 #include <string.h>
 #include <task.h>
 
@@ -9,9 +11,9 @@
  * the interrupt table: one entry for every way the cpu can get interrupted.
  * the first 32 are the cpu's own complaints (divide by zero, page fault and
  * so on), 32-47 are hardware like the timer and keyboard coming through the
- * pic, and 48 is how a task politely gives up its turn. every entry points at
- * a tiny assembly stub, and all the stubs end up in interrupt_handler()
- * further down.
+ * pic, 48 is how a task politely gives up its turn, and 0x80 is how craftos
+ * makes a system call. every entry points at a tiny assembly stub, and all
+ * the stubs end up in interrupt_handler() further down.
  */
 
 struct idt_entry {
@@ -34,6 +36,7 @@ static struct idt_ptr idtr;
 static irq_handler_t irq_handlers[16];
 
 extern const uint32_t isr_stub_table[IDT_VECTORS];
+extern void isr128(void);
 extern void idt_load(struct idt_ptr *ptr);
 
 static const char *const exception_names[32] = {
@@ -47,21 +50,30 @@ static const char *const exception_names[32] = {
     "Hypervisor injection exception", "VMM communication exception", "Security exception", "Reserved",
 };
 
+static void idt_set(int i, uint32_t addr, uint8_t type_attr)
+{
+    idt[i].offset_low = addr & 0xFFFF;
+    idt[i].offset_high = addr >> 16;
+    idt[i].selector = KERNEL_CS;
+    idt[i].zero = 0;
+    idt[i].type_attr = type_attr;
+}
+
 /*
  * point every entry at its stub, in the kernel's code segment. the 0x8e flag
  * means "this entry is real, kernel only, and a 32-bit interrupt gate", which
  * also keeps interrupts switched off while the handler runs.
+ *
+ * the system call entry is different: 0xef makes it a trap gate that ring 3
+ * is allowed to use. a trap gate leaves interrupts on, so a system call that
+ * takes a while (waiting for a key, or for the network) can be swapped out
+ * like any other thread.
  */
 void idt_init(void)
 {
-    for (int i = 0; i < IDT_VECTORS; i++) {
-        uint32_t addr = isr_stub_table[i];
-        idt[i].offset_low = addr & 0xFFFF;
-        idt[i].offset_high = addr >> 16;
-        idt[i].selector = 0x08;
-        idt[i].zero = 0;
-        idt[i].type_attr = 0x8E;
-    }
+    for (int i = 0; i < IDT_VECTORS; i++)
+        idt_set(i, isr_stub_table[i], 0x8E);
+    idt_set(SYSCALL_VECTOR, (uint32_t)isr128, 0xEF);
     idtr.limit = sizeof(idt) - 1;
     idtr.base = (uint32_t)&idt;
     idt_load(&idtr);
@@ -74,17 +86,18 @@ void irq_register(uint8_t irq, irq_handler_t handler)
 }
 
 /*
- * the panic screen. the whole text screen turns red, with the craft kernel
- * banner and the reason on it, and then the cpu stops for good. if the
- * desktop was up, it switches back to text mode first so you can actually see
- * it. a cpu exception also gets its registers listed under the banner, since
- * those are what tell you where it went wrong.
+ * the panic screen, for when something goes wrong that we can't recover from.
+ * the whole text screen turns red with the craft kernel banner and the reason
+ * in the middle, and then the cpu stops for good. if the desktop was showing,
+ * we drop back to text mode first, or nobody would ever see it. when it was a
+ * cpu exception, the registers go underneath too, since they're the best clue
+ * to where things went wrong.
  */
 static void __attribute__((noreturn)) panic_screen(const char *reason, struct regs *r)
 {
     __asm__ volatile("cli");
-    if (gfx_active())
-        gfx_exit();
+    if (screen_is_graphics())
+        screen_text();
     console_set_color(VGA_WHITE, VGA_RED);
     console_clear();
 
@@ -108,13 +121,23 @@ static void __attribute__((noreturn)) panic_screen(const char *reason, struct re
 }
 
 /*
- * there's no way to recover from a cpu exception yet, so every one of them
- * ends up on the panic screen.
+ * a cpu exception in the kernel itself can't be recovered from, so it ends up
+ * on the panic screen. but if it happened in ring 3, it was craftos that went
+ * wrong, and the kernel is fine: craftos gets stopped, and the kernel starts
+ * it again. the faulting thread never runs again, so we carry on as whoever
+ * the scheduler picks next.
  */
-static void exception(struct regs *r)
+static uint32_t exception(struct regs *r)
 {
     char reason[64];
     ksnprintf(reason, sizeof(reason), "cpu exception %u: %s", r->int_no, exception_names[r->int_no]);
+    if (from_user(r)) {
+        uint32_t cr2 = 0;
+        if (r->int_no == 14)
+            __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        os_fault(reason, r->eip, cr2);
+        return task_schedule((uint32_t)r, false);
+    }
     panic_screen(reason, r);
 }
 
@@ -128,10 +151,20 @@ static void exception(struct regs *r)
 uint32_t interrupt_handler(struct regs *r)
 {
     if (r->int_no < 32)
-        exception(r);
+        return exception(r);
+
+    /*
+     * exactly when an interrupt arrives is a little random, which makes it
+     * good food for the entropy pool
+     */
+    random_add(rdtsc_low() ^ r->int_no << 24);
 
     if (r->int_no == TASK_YIELD_VECTOR)
         return task_schedule((uint32_t)r, false);
+    if (r->int_no == SYSCALL_VECTOR) {
+        syscall_handler(r);
+        return (uint32_t)r;
+    }
 
     uint8_t irq = r->int_no - 32;
     if (irq_handlers[irq])

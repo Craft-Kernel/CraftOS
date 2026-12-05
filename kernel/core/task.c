@@ -5,29 +5,44 @@
 #include <task.h>
 
 /*
- * the scheduler.
+ * the scheduler: it shares the one cpu out between all the tasks, a slice at
+ * a time.
  *
- * a thread that isn't running is parked inside an interrupt: its stack holds
- * the frame isr_common pushed (struct regs), and esp points at it. switching
- * tasks is just a matter of handing back a different task's esp from
- * interrupt_handler, so the pops and the iret carry on as that task instead.
+ * the trick is that a task that isn't running is always paused inside an
+ * interrupt. its stack holds everything the interrupt stub saved (a struct
+ * regs), and its esp points at that. so switching tasks is just a matter of
+ * handing interrupt_handler a different task's esp to return to: the stub
+ * pops that task's registers instead, and off it goes.
  *
- * a new thread gets a frame built by hand, as if it had been interrupted
- * right at the start of task_start, which calls the real entry point and
- * tidies up if it ever returns.
+ * a brand new task doesn't have a saved frame yet, so we build one by hand,
+ * as if it had been interrupted right at the start of task_start. that calls
+ * the real entry point, and tidies up if it ever returns.
  *
- * interrupt handlers use the table too, so normal code switches interrupts
- * off (irq_save) while it changes anything.
+ * interrupt handlers use the task table too, so normal code only changes it
+ * with interrupts switched off (irq_save).
+ *
+ * user threads (craftos's) work the same way, except that they were
+ * interrupted in ring 3, so the frame also holds their ring 3 stack, and the
+ * iret drops them straight back down to ring 3. for that to work, the cpu has
+ * to know where each thread's kernel stack is, so every switch updates the
+ * tss with the incoming thread's.
+ *
+ * every task also gets its own floating point registers. most of the kernel
+ * never touches floating point, but the javascript engine does, so on every
+ * switch the outgoing task's x87 state is saved (fnsave) and the incoming
+ * one's put back (frstor). that's 108 bytes each way, a hundred times a
+ * second, which is nothing.
  */
 
 /*
- * AI Contribution (Bug Fix): stacks are 32 kib now (they were 16), and the
- * bottom word of each one holds STACK_CANARY. the stacks sit right next to
- * each other with nothing in between, so running off the end of one used to
- * quietly scribble over the next thread's saved registers, and something
- * would crash much later for no visible reason. the scheduler checks the
- * canary every time it switches away from a thread, and panics with the
- * thread's name the moment it's been overwritten.
+ * AI Contribution (Bug Fix): the bottom word of each stack holds
+ * STACK_CANARY. the stacks sit right next to each other with nothing in
+ * between, and interrupts (the network card's, mostly) run on whichever one
+ * they land on, so running off the end of one used to quietly scribble over
+ * the next thread's saved registers, and something would crash much later for
+ * no visible reason. the scheduler checks the canary every time it switches
+ * away from a thread, and panics with the thread's name the moment it's been
+ * overwritten.
  */
 #define STACK_SIZE   32768
 #define STACK_CANARY 0xC4AF57ACu
@@ -35,8 +50,31 @@
 static struct task tasks[MAX_TASKS];
 static uint8_t stacks[MAX_TASKS][STACK_SIZE] __attribute__((aligned(16)));
 
+#define FPU_STATE 108
+static uint8_t fpu_state[MAX_TASKS][FPU_STATE] __attribute__((aligned(16)));
+static uint8_t fpu_clean[FPU_STATE] __attribute__((aligned(16)));
+
+/*
+ * switches the floating point unit on properly: no emulation (em off), proper
+ * waiting and error reporting (mp and ne on), and no lazy switching (ts off).
+ * then it makes a clean starting state for new tasks, with every exception
+ * masked and rounding set to double precision, so sums come out exactly the
+ * way javascript's 64-bit numbers expect.
+ */
+static void fpu_init(void)
+{
+    uint32_t cr0;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 &= ~((1u << 2) | (1u << 3));
+    cr0 |= (1u << 1) | (1u << 5);
+    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0));
+    uint16_t control = 0x027F;
+    __asm__ volatile("fninit; fldcw %0" : : "m"(control));
+    __asm__ volatile("fnsave %0" : "=m"(fpu_clean));
+    __asm__ volatile("frstor %0" : : "m"(fpu_clean));
+}
+
 static int current = -1;
-static volatile int no_preempt;     /* AI Contribution (Bug Fix): see task_preempt_off */
 static int idle_slot;
 static int next_pid = 2;
 static uint32_t window_start;
@@ -62,31 +100,6 @@ struct task *task_current(void)
     return &tasks[current];
 }
 
-int task_lookup(const char *s)
-{
-    if (*s >= '0' && *s <= '9') {
-        int pid = 0;
-        for (; *s >= '0' && *s <= '9'; s++)
-            pid = pid * 10 + (*s - '0');
-        return *s || !task_by_pid(pid) ? TASK_ERR_NO_SUCH : pid;
-    }
-    for (int i = 0; i < MAX_TASKS; i++)
-        if (tasks[i].state != TASK_FREE && tasks[i].state != TASK_DEAD && strcmp(tasks[i].name, s) == 0)
-            return tasks[i].pid;
-    return TASK_ERR_NO_SUCH;
-}
-
-const char *task_error(int err)
-{
-    switch (err) {
-    case TASK_ERR_NO_SUCH:    return "no such task";
-    case TASK_ERR_PROTECTED:  return "that's part of the kernel and can't be stopped";
-    case TASK_ERR_FULL:       return "too many tasks";
-    case TASK_ERR_NOT_THREAD: return "apps can't be paused";
-    default:                  return "error";
-    }
-}
-
 void task_rename(int pid, const char *name)
 {
     struct task *t = task_by_pid(pid);
@@ -104,7 +117,7 @@ static int free_slot(void)
     return -1;
 }
 
-static void task_exit(void)
+void task_exit(void)
 {
     uint32_t flags = irq_save();
     tasks[current].state = TASK_DEAD;
@@ -142,8 +155,10 @@ static int make_thread(int slot, int pid, const char *name, void (*entry)(void))
 
     struct task *t = &tasks[slot];
     memset(t, 0, sizeof(*t));
+    memcpy(fpu_state[slot], fpu_clean, FPU_STATE);
     t->pid = pid;
     t->kind = TASK_THREAD;
+    t->user = false;
     t->esp = (uint32_t)sp;
     t->entry = entry;
     t->started = timer_ticks();
@@ -161,7 +176,51 @@ int task_spawn(const char *name, void (*entry)(void))
     return pid;
 }
 
-int task_add_app(const char *name, void (*close)(void *ctx), void *ctx)
+/*
+ * a user thread's pretend frame is the same idea, except it looks like it
+ * was interrupted in ring 3: the ring 3 stack and data segments go on top,
+ * and cs is craftos's code segment, so the iret drops straight into ring 3
+ * at eip, with esp as its stack.
+ */
+static int make_user_thread(int slot, int pid, const char *name, uint32_t eip, uint32_t esp)
+{
+    *(uint32_t *)stacks[slot] = STACK_CANARY;    /* AI Contribution (Bug Fix) */
+    uint32_t *sp = (uint32_t *)(stacks[slot] + STACK_SIZE);
+    *--sp = USER_DS;
+    *--sp = esp;
+    *--sp = 0x202;
+    *--sp = USER_CS;
+    *--sp = eip;
+    *--sp = 0;
+    *--sp = 0;
+    for (int i = 0; i < 8; i++)
+        *--sp = 0;
+    for (int i = 0; i < 4; i++)
+        *--sp = USER_DS;
+
+    struct task *t = &tasks[slot];
+    memset(t, 0, sizeof(*t));
+    memcpy(fpu_state[slot], fpu_clean, FPU_STATE);
+    t->pid = pid;
+    t->kind = TASK_THREAD;
+    t->user = true;
+    t->esp = (uint32_t)sp;
+    t->started = timer_ticks();
+    strlcpy(t->name, name, sizeof(t->name));
+    t->state = TASK_READY;
+    return pid;
+}
+
+int task_spawn_user(const char *name, uint32_t eip, uint32_t esp)
+{
+    uint32_t flags = irq_save();
+    int slot = free_slot();
+    int pid = slot < 0 ? TASK_ERR_FULL : make_user_thread(slot, next_pid++, name, eip, esp);
+    irq_restore(flags);
+    return pid;
+}
+
+int task_add_app(const char *name)
 {
     uint32_t flags = irq_save();
     int slot = free_slot();
@@ -171,8 +230,7 @@ int task_add_app(const char *name, void (*close)(void *ctx), void *ctx)
         memset(t, 0, sizeof(*t));
         t->pid = pid = next_pid++;
         t->kind = TASK_APP;
-        t->close = close;
-        t->ctx = ctx;
+        t->user = true;
         t->started = timer_ticks();
         strlcpy(t->name, name, sizeof(t->name));
         t->state = TASK_READY;
@@ -219,9 +277,10 @@ int task_kill_anyway(int pid)
 }
 
 /*
- * ends a task. the kernel's own tasks are protected. an app's task gets
- * closed through its window, and a thread just gets marked dead, so the
- * scheduler can give its slot back once it's off the cpu.
+ * ends a task. the kernel's own tasks are protected. an app's entry just
+ * comes off the list (craftos closes its window itself before it asks), and
+ * a thread gets marked dead, so the scheduler can give its slot back once
+ * it's off the cpu.
  */
 int task_kill(int pid)
 {
@@ -231,12 +290,7 @@ int task_kill(int pid)
     if (s < 0 || tasks[s].state == TASK_DEAD)
         return TASK_ERR_NO_SUCH;
 
-    /*
-     * an app's task is closed through its window, which removes the task
-     * itself
-     */
     if (tasks[s].kind == TASK_APP) {
-        tasks[s].close(tasks[s].ctx);
         task_remove(pid);
         return 0;
     }
@@ -245,7 +299,43 @@ int task_kill(int pid)
     tasks[s].state = TASK_DEAD;
     irq_restore(flags);
     tcp_drop_task(pid);     /* AI Contribution (Bug Fix): give back its sockets */
+    if (s == current)
+        task_yield();
     return 0;
+}
+
+/*
+ * craftos has stopped, so everything that belonged to it goes: its threads
+ * get marked dead (the scheduler tidies them up), and its apps just come off
+ * the list.
+ */
+void task_kill_user(void)
+{
+    uint32_t flags = irq_save();
+    for (int i = 0; i < MAX_TASKS; i++) {
+        if (tasks[i].state == TASK_FREE || !tasks[i].user)
+            continue;
+        tasks[i].state = tasks[i].kind == TASK_APP ? TASK_FREE : TASK_DEAD;
+    }
+    irq_restore(flags);
+
+    /*
+     * AI Contribution (Bug Fix): and every connection craftos had open goes
+     * too, or a restart would leave them all taken. only user threads ever
+     * open sockets, so dropping by pid for each one catches them all.
+     */
+    for (int i = 0; i < MAX_TASKS; i++)
+        if (tasks[i].user && tasks[i].kind == TASK_THREAD)
+            tcp_drop_task(tasks[i].pid);
+}
+
+bool task_user_alive(void)
+{
+    for (int i = 0; i < MAX_TASKS; i++)
+        if (tasks[i].user && tasks[i].kind == TASK_THREAD &&
+            tasks[i].state != TASK_FREE && tasks[i].state != TASK_DEAD)
+            return true;
+    return false;
 }
 
 static int set_paused(int pid, bool pause)
@@ -293,65 +383,6 @@ int task_snapshot(struct task **out, int max)
         out[j] = &tasks[i];
     }
     return n;
-}
-
-const char *task_state_name(const struct task *t)
-{
-    if (t->kind == TASK_APP)
-        return "app";
-    if (t == &tasks[current])
-        return "running";
-    switch (t->state) {
-    case TASK_READY:    return "ready";
-    case TASK_WAITING:  return "waiting";
-    case TASK_SLEEPING: return "sleeping";
-    case TASK_PAUSED:   return "paused";
-    default:            return "?";
-    }
-}
-
-/*
- * writes out the task list the way ps shows it: pid, state, cpu use, time
- * used, name and whatever status line the task keeps for itself. apps don't
- * have cpu numbers of their own, since they run inside the desktop.
- */
-int task_describe(char *buf, int size)
-{
-    struct task *list[MAX_TASKS];
-    int n = task_snapshot(list, MAX_TASKS);
-    uint32_t hz = timer_hz();
-
-    int len = ksnprintf(buf, size, "  PID  STATE     CPU   TIME  NAME        INFO\n");
-    for (int i = 0; i < n && len < size; i++) {
-        struct task *t = list[i];
-        if (t->kind == TASK_APP) {
-            len += ksnprintf(buf + len, size - len, "%5d  %-8s    -      -  %-10s  %s\n",
-                             t->pid, task_state_name(t), t->name, t->info);
-        } else {
-            uint32_t secs = t->ticks / hz;
-            len += ksnprintf(buf + len, size - len, "%5d  %-8s %3u%%  %2u:%02u  %-10s  %s\n",
-                             t->pid, task_state_name(t), t->cpu_percent,
-                             secs / 60, secs % 60, t->name, t->info);
-        }
-    }
-    return len < size ? len : size - 1;
-}
-
-/*
- * AI Contribution (Bug Fix): switches preemption off and back on, counting,
- * so it can be nested. while it's off, the timer doesn't take the cpu away
- * from whoever's running, but interrupts still happen (the clock, the
- * keyboard and the network keep working). it's how the ram disk keeps one
- * thread from being switched out halfway through changing it.
- */
-void task_preempt_off(void)
-{
-    __atomic_add_fetch(&no_preempt, 1, __ATOMIC_SEQ_CST);
-}
-
-void task_preempt_on(void)
-{
-    __atomic_sub_fetch(&no_preempt, 1, __ATOMIC_SEQ_CST);
 }
 
 /* ---- giving up the cpu ---- */
@@ -436,6 +467,9 @@ uint32_t task_schedule(uint32_t esp, bool tick)
     if (tick)
         account(now);
 
+    if (tasks[0].state == TASK_DEAD)
+        panic("the kernel task (pid 1) was killed");
+
     /*
      * AI Contribution (Bug Fix): slot 0 runs on the boot stack, so it has no
      * canary of its own to check
@@ -448,15 +482,11 @@ uint32_t task_schedule(uint32_t esp, bool tick)
     }
 
     /*
-     * AI Contribution (Bug Fix): while something has switched preemption off
-     * (the ram disk, mostly), a timer tick doesn't move the cpu on. a task
-     * giving up its turn on purpose still does.
+     * a user thread that's asked not to be swapped out keeps the cpu through
+     * timer ticks (but not if it gives up its turn itself, or dies)
      */
-    if (tick && no_preempt)
+    if (tick && tasks[current].no_preempt > 0 && tasks[current].state == TASK_READY)
         return esp;
-
-    if (tasks[0].state == TASK_DEAD)
-        panic("the kernel task (pid 1) was killed");
 
     for (int i = 0; i < MAX_TASKS; i++) {
         struct task *t = &tasks[i];
@@ -486,7 +516,12 @@ uint32_t task_schedule(uint32_t esp, bool tick)
             panic("no tasks left to run");
     }
 
+    if (next != current) {
+        __asm__ volatile("fnsave %0" : "=m"(fpu_state[current]));
+        __asm__ volatile("frstor %0" : : "m"(fpu_state[next]));
+    }
     current = next;
+    tss_set_kernel_stack((uint32_t)(stacks[next] + STACK_SIZE));
     return tasks[next].esp;
 }
 
@@ -505,11 +540,12 @@ static void idle_main(void)
  */
 void tasks_init(void)
 {
+    fpu_init();
     struct task *k = &tasks[0];
     k->pid = 1;
     k->kind = TASK_THREAD;
     k->state = TASK_READY;
-    strlcpy(k->name, "shell", sizeof(k->name));
+    strlcpy(k->name, "kernel", sizeof(k->name));
 
     idle_slot = 1;
     make_thread(idle_slot, 0, "idle", idle_main);

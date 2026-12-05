@@ -1,4 +1,6 @@
 #pragma once
+#include <abi.h>
+#include <ip.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -19,35 +21,10 @@
  * it waits so the rest of the system carries on.
  */
 
-#define IP(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
-
-struct net_config {
-    bool card;          /* we found a card we know how to drive */
-    bool configured;    /* we've got an ip address */
-    uint8_t mac[6];
-    uint32_t ip, mask, gateway, dns, dhcp_server;
-    uint32_t lease_secs;
-    uint32_t rx_frames, tx_frames, rx_bytes, tx_bytes;
-};
+/* struct net_config and the NET_ERR_ codes are in abi.h, since craftos sees them too. */
 
 extern struct net_config net;
 extern volatile bool net_in_irq;
-
-/* errors are negative numbers, just like the file system's. */
-enum {
-    NET_ERR_NO_CARD = -1,
-    NET_ERR_NO_ADDRESS = -2,
-    NET_ERR_TIMEOUT = -3,
-    NET_ERR_NO_HOST = -4,
-    NET_ERR_REFUSED = -5,
-    NET_ERR_RESET = -6,
-    NET_ERR_FULL = -7,
-    NET_ERR_CLOSED = -8,
-    NET_ERR_BAD_URL = -9,
-    NET_ERR_NO_ROUTE = -10,
-};
-
-const char *net_error(int err);
 
 /* finds the card and starts it up. false if there isn't one. */
 bool net_init(void);
@@ -60,10 +37,6 @@ bool net_dhcp(void);
 
 /* the driver calls this for every frame that arrives. */
 void net_receive(const uint8_t *frame, int len);
-
-/* like "10.0.2.15" */
-void net_format_ip(uint32_t ip, char *out);
-bool net_parse_ip(const char *s, uint32_t *ip);
 
 /*
  * sends one ping, and gives back how long the round trip took in ticks, or an
@@ -111,6 +84,13 @@ void tcp_close(int s);
  * the task is killed and can't close them itself. the other end gets a reset.
  */
 void tcp_drop_task(int pid);
+
+/*
+ * AI Contribution (Bug Fix): drops every connection a task had open, for when
+ * the task is killed and can't close them itself. the other end gets a reset.
+ */
+void tcp_drop_task(int pid);
+void tcp_close_all(void);
 void tcp_receive(uint32_t src, const uint8_t *seg, int len);
 
 /* the network card's driver. */

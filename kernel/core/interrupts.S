@@ -70,9 +70,15 @@ IRQ \n
 # the same treatment as everything else.
 ISR_NOERR 48
 
+# and 0x80 (128) is how craftos asks the kernel for something: a system call.
+ISR_NOERR 128
+.global isr128
+
 # where every stub ends up. it saves all the registers, switches to the
 # kernel's data segments, and calls the c code with a pointer to everything
-# it saved (that's struct regs in cpu.h).
+# it saved (that's struct regs in cpu.h). if we came from ring 3, the cpu has
+# already switched to this thread's kernel stack (the tss said where), and
+# popping craftos's own segments back off at the end puts it back how it was.
 #
 # interrupt_handler hands back the stack to carry on with. usually it's the
 # same one we came in on, but when the scheduler decides to switch tasks,
