@@ -33,10 +33,49 @@ struct window imgview_window = {
     .min_w = 200, .min_h = 160, .resizable = true, .draw = draw,
 };
 
+/* whether a name ends in one of these extensions (any case), from a null-ended list */
+static bool has_ext(const char *name, const char *const *exts)
+{
+    const char *dot = 0;
+    for (const char *p = name; *p; p++)
+        if (*p == '.')
+            dot = p;
+    if (!dot || dot == name)
+        return false;
+    for (; *exts; exts++)
+        if (strcasecmp(dot + 1, *exts) == 0)
+            return true;
+    return false;
+}
+
+/* the one kind of picture image_decode can read in this release */
 bool is_image_name(const char *name)
 {
-    int len = strlen(name);
-    return len > 5 && strcmp(name + len - 5, ".cimg") == 0;
+    static const char *const exts[] = { "cimg", 0 };
+    return has_ext(name, exts);
+}
+
+static const char *const music_exts[] = { "mp3", "wav", "ogg", "flac", "m4a", "aac", "mid", "midi", 0 };
+static const char *const video_exts[] = { "mp4", "webm", "avi", "mov", "mkv", "wmv", "m4v", 0 };
+
+bool is_media_name(const char *name)
+{
+    return has_ext(name, music_exts) || has_ext(name, video_exts);
+}
+
+/*
+ * there's no sound card driver or video decoder yet, so music and videos
+ * can't be played. rather than open them in notepad as a screenful of junk,
+ * this just says so.
+ */
+void media_open(int node)
+{
+    static char msg[96];
+    const char *name = fs_node(node)->name;
+    bool music = has_ext(name, music_exts);
+    ksnprintf(msg, sizeof(msg), "%s is %s. CraftOS can't play %s yet.", name,
+              music ? "music" : "a video", music ? "music" : "videos");
+    gui_message(ICON_INFO, music ? "Music" : "Videos", msg);
 }
 
 static struct image *load_cached(int node)
