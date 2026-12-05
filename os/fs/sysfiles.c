@@ -2,7 +2,7 @@
 #include <cpu.h>
 #include <fs.h>
 #include <net.h>
-#include <pci.h>
+#include <heap.h>
 #include <string.h>
 #include <sysfiles.h>
 #include <task.h>
@@ -30,7 +30,7 @@
 
 static uint32_t mem_kib;
 
-extern char kernel_end[];
+extern char os_end[];
 
 /*
  * the pictures that assets.s builds into the kernel. each one has a label at
@@ -50,9 +50,25 @@ STATUS_SIZES(fail)
 #undef STATUS_ICON
 #undef STATUS_SIZES
 
+/*
+ * your own files, from files.s: where each one goes inside your home folder,
+ * and where its bytes start and end.
+ */
+struct home_file {
+    const char *path;
+    const char *start, *end;
+};
+extern const struct home_file home_files[], home_files_end[];
+
 extern const char asset_sans_12[], asset_sans_12_end[];
+extern const char asset_sans_10[], asset_sans_10_end[];
 extern const char asset_sans_bold_12[], asset_sans_bold_12_end[];
 extern const char asset_sol_cards[], asset_sol_cards_end[], asset_sol_extras[], asset_sol_extras_end[];
+extern const char asset_tetris_blocks[], asset_tetris_blocks_end[];
+extern const char asset_snake_sprites[], asset_snake_sprites_end[];
+#define FONT_SIZE(s) extern const char asset_sans_##s[], asset_sans_##s##_end[], asset_sans_bold_##s[], asset_sans_bold_##s##_end[];
+FONT_SIZE(20)
+#undef FONT_SIZE
 
 /*
  * the app icons, each at 16, 28, 32 and 48 pixels, plus the white start cube
@@ -61,8 +77,8 @@ extern const char asset_sol_cards[], asset_sol_cards_end[], asset_sol_extras[], 
 #define APP_ICON(n, s) extern const char asset_app_##n##_##s[], asset_app_##n##_##s##_end[];
 #define APP_SIZES(n) APP_ICON(n, 16) APP_ICON(n, 28) APP_ICON(n, 32) APP_ICON(n, 48)
 #define APP_LIST APP_SIZES(files) APP_SIZES(term) APP_SIZES(tasks) APP_SIZES(settings) \
-                 APP_SIZES(notes) APP_SIZES(photos) \
-                 APP_SIZES(mines) APP_SIZES(trash) APP_SIZES(solitaire) \
+                 APP_SIZES(calc) APP_SIZES(notes) APP_SIZES(photos) APP_SIZES(clock) \
+                 APP_SIZES(mines) APP_SIZES(trash) APP_SIZES(paint) APP_SIZES(solitaire) APP_SIZES(tetris) APP_SIZES(snake) APP_SIZES(folder) \
                  APP_ICON(start, 16) APP_ICON(start, 22)
 APP_LIST
 #undef APP_ICON
@@ -82,13 +98,26 @@ static int gen_uptime(char *buf, int size)
                      s, t % hz * 100 / hz, s / 3600, s / 60 % 60, s % 60);
 }
 
+/*
+ * how the memory's shared out: the kernel keeps everything below 32 mib for
+ * itself, and craftos gets the rest, with its program at the bottom and its
+ * heap filling the space above.
+ */
 static int gen_meminfo(char *buf, int size)
 {
-    uint32_t image = ((uint32_t)kernel_end - 0x100000) / 1024;
+    struct mem_info m;
+    system_mem_info(&m);
     return ksnprintf(buf, size,
-                     "total:        %u KiB\n"
-                     "kernel image: %u KiB\n",
-                     mem_kib + 1024, image);
+                     "total:          %u KiB\n"
+                     "kernel:         %u KiB (heap %u of %u KiB used)\n"
+                     "craftos:        %u KiB, from %p to %p\n"
+                     "craftos image:  %u KiB\n"
+                     "craftos heap:   %u of %u KiB used\n",
+                     m.total_kib + 1024, m.user_start / 1024,
+                     m.kernel_heap_used / 1024, m.kernel_heap_size / 1024,
+                     (m.user_end - m.user_start) / 1024, (void *)m.user_start, (void *)m.user_end,
+                     ((uint32_t)os_end - m.user_start) / 1024,
+                     (uint32_t)(heap_used() / 1024), (uint32_t)(heap_size() / 1024));
 }
 
 /*
@@ -160,13 +189,7 @@ static int gen_null(char *buf, int size)
 
 static int gen_boot_log(char *buf, int size)
 {
-    int len;
-    const char *log = console_log(&len);
-    if (len > size - 1)
-        len = size - 1;
-    memcpy(buf, log, len);
-    buf[len] = '\0';
-    return len;
+    return console_log(buf, size);
 }
 
 static int gen_net(char *buf, int size)
@@ -181,12 +204,13 @@ static int gen_pci(char *buf, int size)
 
 static int gen_kernel_info(char *buf, int size)
 {
+    struct mem_info m;
+    system_mem_info(&m);
     return ksnprintf(buf, size,
                      "%s %s\n"
                      "loaded at 0x00100000 by a multiboot bootloader\n"
-                     "image ends at %p (%u KiB)\n",
-                     KERNEL_NAME, OS_VERSION, kernel_end,
-                     ((uint32_t)kernel_end - 0x100000) / 1024);
+                     "keeps memory below %p to itself; %s runs above it, in ring 3\n",
+                     KERNEL_NAME, OS_VERSION, (void *)m.user_start, OS_NAME);
 }
 
 /*
@@ -209,6 +233,24 @@ void sysfiles_init(uint32_t mem_upper_kib)
     fs_add_dir("/home/crafter/Desktop", false);
     fs_add_dir("/home/crafter/Desktop/Stuff", false);
     fs_add_dir("/home/crafter/.trash", false);
+    fs_add_dir("/home/crafter/images", false);
+    fs_add_dir("/home/crafter/videos", false);
+    fs_add_dir("/home/crafter/music", false);
+    fs_add_dir("/home/crafter/documents", false);
+    fs_add_dir("/home/crafter/downloads", false);
+
+    /*
+     * and the files linked in by files.s. they're yours, so unlike the
+     * other built-in files they can be moved, renamed and thrown away,
+     * though what's inside them stays as it was built.
+     */
+    for (const struct home_file *h = home_files; h < home_files_end; h++) {
+        char path[128];
+        ksnprintf(path, sizeof(path), FS_HOME "/%s", h->path);
+        int n = fs_add_blob(path, h->start, h->end - h->start);
+        if (n >= 0)
+            fs_node(n)->readonly = false;
+    }
     fs_add_dir("/proc", true);
     fs_add_dir("/tmp", false);
     fs_add_dir("/usr", true);
@@ -253,11 +295,13 @@ void sysfiles_init(uint32_t mem_upper_kib)
                 "\n"
                 "Try dragging this file: onto the Stuff folder to move it\n"
                 "inside, onto the Recycle Bin to throw it away, or into a\n"
-                "Files window. Files you drag out of the file manager onto\n"
-                "the desktop land in ~/Desktop. Escape cancels a drag.\n",
+                "Craft Explorer window. Files you drag out of Craft\n"
+                "Explorer onto the desktop land in ~/Desktop. Escape\n"
+                "cancels a drag.\n",
                 false);
     fs_add_file(FS_HOME "/notes.txt",
                 "Ideas for CraftOS:\n"
+                "- a paint program\n"
                 "- saving files to a real disk\n"
                 "- a few small games\n",
                 false);
@@ -298,10 +342,18 @@ void sysfiles_init(uint32_t mem_upper_kib)
 
     fs_add_live("/var/log/boot.log", gen_boot_log);
 
-    /* solitaire's card sheets (see tools/make-solitaire-cards.sh) */
+    /* solitaire's card sheets (see tools/assets/make-solitaire-cards.sh) */
     fs_add_dir("/usr/share/solitaire", true);
     fs_add_blob("/usr/share/solitaire/cards.cimg", asset_sol_cards, asset_sol_cards_end - asset_sol_cards);
     fs_add_blob("/usr/share/solitaire/extras.cimg", asset_sol_extras, asset_sol_extras_end - asset_sol_extras);
+
+    /* tetris's block sheet, from the craftos tetris design */
+    fs_add_dir("/usr/share/tetris", true);
+    fs_add_blob("/usr/share/tetris/blocks.cimg", asset_tetris_blocks, asset_tetris_blocks_end - asset_tetris_blocks);
+
+    /* snake's sprite sheet, from the craftos snake design */
+    fs_add_dir("/usr/share/snake", true);
+    fs_add_blob("/usr/share/snake/sprites.cimg", asset_snake_sprites, asset_snake_sprites_end - asset_snake_sprites);
 
     fs_add_dir("/usr/share/wallpapers", true);
     fs_add_dir("/usr/share/icons", true);
@@ -335,5 +387,11 @@ void sysfiles_init(uint32_t mem_upper_kib)
 
     fs_add_dir("/usr/share/fonts", true);
     fs_add_blob("/usr/share/fonts/sans-12.cfnt", asset_sans_12, asset_sans_12_end - asset_sans_12);
+    fs_add_blob("/usr/share/fonts/sans-10.cfnt", asset_sans_10, asset_sans_10_end - asset_sans_10);
     fs_add_blob("/usr/share/fonts/sans-bold-12.cfnt", asset_sans_bold_12, asset_sans_bold_12_end - asset_sans_bold_12);
+#define FONT_SIZE(s) \
+    fs_add_blob("/usr/share/fonts/sans-" #s ".cfnt", asset_sans_##s, asset_sans_##s##_end - asset_sans_##s); \
+    fs_add_blob("/usr/share/fonts/sans-bold-" #s ".cfnt", asset_sans_bold_##s, asset_sans_bold_##s##_end - asset_sans_bold_##s);
+    FONT_SIZE(20)
+#undef FONT_SIZE
 }
