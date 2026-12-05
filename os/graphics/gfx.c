@@ -1,222 +1,48 @@
 #include <font.h>
 #include <gfx.h>
 #include <image.h>
-#include <io.h>
+#include <sys.h>
 #include <stddef.h>
 
 /*
- * graphics, through the bochs vga interface (bga), which qemu, bochs and
- * virtualbox all pretend to have. it's refreshingly simple: a handful of
- * registers behind two i/o ports. tell it the resolution and colour depth,
- * flip the enable bit, and the card hands us one big flat block of memory
- * where every pixel lives. no bios calls, no mode tables.
+ * graphics. the kernel does the part that needs the hardware: switching the
+ * card into 1280x720 and back to text mode, which takes a pile of i/o port
+ * writes. it hands us the address of the card's pixel memory, which it has
+ * let ring 3 at, so after that we draw everything ourselves, straight into
+ * our own back buffer, and copy it across to the screen.
  */
-
-#define BGA_INDEX 0x01CE
-#define BGA_DATA  0x01CF
-
-enum { BGA_ID, BGA_XRES, BGA_YRES, BGA_BPP, BGA_ENABLE };
-
-#define BGA_ENABLED  0x01
-#define BGA_LFB      0x40
-#define BGA_MIN_ID   0xB0C0
 
 static volatile uint32_t *screen;
 static uint32_t back[GFX_WIDTH * GFX_HEIGHT];
 static uint8_t font[256 * FONT_H];
-
-static void bga_write(uint16_t reg, uint16_t val)
-{
-    outw(BGA_INDEX, reg);
-    outw(BGA_DATA, val);
-}
-
-static uint16_t bga_read(uint16_t reg)
-{
-    outw(BGA_INDEX, reg);
-    return inw(BGA_DATA);
-}
-
-/*
- * we need to know where that block of pixel memory is, and the card says so
- * in the first address slot (bar0) of its pci settings. we only look on bus
- * 0, since that's where qemu always puts it.
- */
-static uint32_t pci_read(uint8_t dev, uint8_t offset)
-{
-    outl(0xCF8, 0x80000000 | dev << 11 | (offset & 0xFC));
-    return inl(0xCFC);
-}
-
-static uint32_t find_framebuffer(void)
-{
-    for (uint8_t dev = 0; dev < 32; dev++) {
-        if ((pci_read(dev, 0x00) & 0xFFFF) == 0xFFFF)
-            continue;
-        if (pci_read(dev, 0x08) >> 24 == 0x03)
-            return pci_read(dev, 0x10) & 0xFFFFFFF0;
-    }
-    return 0;
-}
-
-/*
- * in text mode, the vga card keeps its 8x16 font in its own memory (plane 2),
- * one letter every 32 bytes. if we point the card's graphics controller at
- * that plane before switching modes, we can copy the whole font out, which
- * gives us a full set of letters without having to bring our own. then the
- * registers go back to their text mode settings.
- */
-static void save_vga_font(void)
-{
-    volatile uint8_t *vram = (volatile uint8_t *)0xA0000;
-
-    outb(0x3CE, 4); outb(0x3CF, 2);
-    outb(0x3CE, 5); outb(0x3CF, 0x00);
-    outb(0x3CE, 6); outb(0x3CF, 0x04);
-
-    for (int c = 0; c < 256; c++)
-        for (int y = 0; y < FONT_H; y++)
-            font[c * FONT_H + y] = vram[c * 32 + y];
-
-    outb(0x3CE, 4); outb(0x3CF, 0);
-    outb(0x3CE, 5); outb(0x3CF, 0x10);
-    outb(0x3CE, 6); outb(0x3CF, 0x0E);
-}
-
-static bool font_saved, active;
+static bool font_fetched, active;
 
 bool gfx_active(void)
 {
     return active;
 }
 
-/*
- * switches into graphics mode: checks there's a bga card at all, finds its
- * pixel memory, saves the text font the first time, then sets 640x480 with 32
- * bits per pixel and turns it on. false if there's no card to use.
- */
 bool gfx_init(void)
 {
     if (active)
         return true;
-    if (bga_read(BGA_ID) < BGA_MIN_ID)
-        return false;
-    uint32_t fb = find_framebuffer();
+    uint32_t fb = syscall0(SYS_SCREEN_GRAPHICS);
     if (!fb)
         return false;
-
-    if (!font_saved) {
-        save_vga_font();
-        font_saved = true;
+    if (!font_fetched) {
+        syscall1(SYS_SCREEN_FONT, (uint32_t)font);
+        font_fetched = true;
     }
-
-    bga_write(BGA_ENABLE, 0);
-    bga_write(BGA_XRES, GFX_WIDTH);
-    bga_write(BGA_YRES, GFX_HEIGHT);
-    bga_write(BGA_BPP, 32);
-    bga_write(BGA_ENABLE, BGA_ENABLED | BGA_LFB);
-
     screen = (volatile uint32_t *)fb;
     active = true;
     return true;
-}
-
-/*
- * going back to text mode. switching the bga off isn't enough on its own:
- * turning it on scribbled graphics settings over the card's standard vga
- * registers, and the pixel memory overlaps where the text font lives, so both
- * have to be put back by hand.
- *
- * these are the register values for the standard 80x25 text mode (the one the
- * bios starts in): the misc output register first, then the sequencer, the
- * crt controller, the graphics controller and the attribute controller, in
- * that order.
- */
-static const uint8_t text_mode_regs[] = {
-    0x67,
-    0x03, 0x00, 0x03, 0x00, 0x02,
-    0x5F, 0x4F, 0x50, 0x82, 0x55, 0x81, 0xBF, 0x1F,
-    0x00, 0x4F, 0x0D, 0x0E, 0x00, 0x00, 0x00, 0x50,
-    0x9C, 0x0E, 0x8F, 0x28, 0x1F, 0x96, 0xB9, 0xA3, 0xFF,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x0E, 0x00, 0xFF,
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07,
-    0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
-    0x0C, 0x00, 0x0F, 0x08, 0x00,
-};
-
-/*
- * writes all the register values back. the crt controller locks its first
- * eight registers with a bit in register 0x11, so that bit is kept clear
- * while we write them. the attribute controller uses one port for both the
- * register number and its value, and reading 0x3da tells it to expect a
- * number next.
- */
-static void write_vga_regs(const uint8_t *r)
-{
-    outb(0x3C2, *r++);
-
-    for (uint8_t i = 0; i < 5; i++) {
-        outb(0x3C4, i);
-        outb(0x3C5, *r++);
-    }
-
-    for (uint8_t i = 0; i < 25; i++) {
-        uint8_t v = *r++;
-        if (i == 0x03)
-            v |= 0x80;
-        if (i == 0x11)
-            v &= ~0x80;
-        outb(0x3D4, i);
-        outb(0x3D5, v);
-    }
-
-    for (uint8_t i = 0; i < 9; i++) {
-        outb(0x3CE, i);
-        outb(0x3CF, *r++);
-    }
-
-    for (uint8_t i = 0; i < 21; i++) {
-        inb(0x3DA);
-        outb(0x3C0, i);
-        outb(0x3C0, *r++);
-    }
-    inb(0x3DA);
-    outb(0x3C0, 0x20);
-}
-
-/*
- * the opposite of save_vga_font: open plane 2 for writing, copy all the
- * letters back in, and close it again.
- */
-static void restore_vga_font(void)
-{
-    volatile uint8_t *vram = (volatile uint8_t *)0xA0000;
-
-    outb(0x3C4, 2); outb(0x3C5, 0x04);
-    outb(0x3C4, 4); outb(0x3C5, 0x06);
-    outb(0x3CE, 4); outb(0x3CF, 0x02);
-    outb(0x3CE, 5); outb(0x3CF, 0x00);
-    outb(0x3CE, 6); outb(0x3CF, 0x04);
-
-    for (int c = 0; c < 256; c++)
-        for (int y = 0; y < 32; y++)
-            vram[c * 32 + y] = y < FONT_H ? font[c * FONT_H + y] : 0;
-
-    outb(0x3C4, 2); outb(0x3C5, 0x03);
-    outb(0x3C4, 4); outb(0x3C5, 0x02);
-    outb(0x3CE, 4); outb(0x3CF, 0x00);
-    outb(0x3CE, 5); outb(0x3CF, 0x10);
-    outb(0x3CE, 6); outb(0x3CF, 0x0E);
 }
 
 void gfx_exit(void)
 {
     if (!active)
         return;
-    bga_write(BGA_ENABLE, 0);
-    write_vga_regs(text_mode_regs);
-    if (font_saved)
-        restore_vga_font();
+    syscall0(SYS_SCREEN_TEXT);
     active = false;
 }
 
@@ -224,23 +50,45 @@ void gfx_exit(void)
  * drawing into the back buffer. everything gets clipped to the current clip
  * rectangle, which is the whole screen unless gfx_clip() made it smaller. the
  * desktop uses that to keep each window's drawing inside its own window.
+ *
+ * underneath the clip there's a limit, which is normally the whole screen
+ * too. when the desktop only needs to redraw one patch, it sets the limit to
+ * that patch, and every clip after that gets cut down to fit inside it. so
+ * the windows can clip themselves the way they always do, and still nothing
+ * outside the patch gets touched.
  */
 
 static int clip_x0, clip_y0, clip_x1 = GFX_WIDTH, clip_y1 = GFX_HEIGHT;
+static int lim_x0, lim_y0, lim_x1 = GFX_WIDTH, lim_y1 = GFX_HEIGHT;
 
 void gfx_clip(int x, int y, int w, int h)
 {
-    clip_x0 = x < 0 ? 0 : x;
-    clip_y0 = y < 0 ? 0 : y;
-    clip_x1 = x + w > GFX_WIDTH ? GFX_WIDTH : x + w;
-    clip_y1 = y + h > GFX_HEIGHT ? GFX_HEIGHT : y + h;
+    clip_x0 = x < lim_x0 ? lim_x0 : x;
+    clip_y0 = y < lim_y0 ? lim_y0 : y;
+    clip_x1 = x + w > lim_x1 ? lim_x1 : x + w;
+    clip_y1 = y + h > lim_y1 ? lim_y1 : y + h;
 }
 
 void gfx_unclip(void)
 {
-    clip_x0 = clip_y0 = 0;
-    clip_x1 = GFX_WIDTH;
-    clip_y1 = GFX_HEIGHT;
+    clip_x0 = lim_x0;
+    clip_y0 = lim_y0;
+    clip_x1 = lim_x1;
+    clip_y1 = lim_y1;
+}
+
+void gfx_limit(int x, int y, int w, int h)
+{
+    lim_x0 = x < 0 ? 0 : x;
+    lim_y0 = y < 0 ? 0 : y;
+    lim_x1 = x + w > GFX_WIDTH ? GFX_WIDTH : x + w;
+    lim_y1 = y + h > GFX_HEIGHT ? GFX_HEIGHT : y + h;
+    gfx_unclip();
+}
+
+void gfx_unlimit(void)
+{
+    gfx_limit(0, 0, GFX_WIDTH, GFX_HEIGHT);
 }
 
 void gfx_fill(int x, int y, int w, int h, uint32_t color)
@@ -561,18 +409,32 @@ void gfx_set_cursor(int shape)
 }
 
 /*
- * copies the finished picture to the screen in one go. rep movsl copies four
- * bytes per step, which is far quicker than a byte by byte loop over all 1.2
- * mb of it.
+ * copies part of the finished picture to the screen, a row at a time. rep
+ * movsl copies four bytes per step, which is far quicker than going pixel by
+ * pixel. the pointer goes back on top afterwards, in case the copy went over
+ * it.
  */
-void gfx_present(int cx, int cy)
+void gfx_present_rect(int x, int y, int w, int h, int cx, int cy)
 {
-    size_t n = GFX_WIDTH * GFX_HEIGHT;
-    const uint32_t *src = back;
-    volatile uint32_t *dst = screen;
-    __asm__ volatile("rep movsl" : "+D"(dst), "+S"(src), "+c"(n) : : "memory");
+    int x1 = x + w > GFX_WIDTH ? GFX_WIDTH : x + w;
+    int y1 = y + h > GFX_HEIGHT ? GFX_HEIGHT : y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+
+    for (int py = y; py < y1 && x < x1; py++) {
+        size_t n = x1 - x;
+        const uint32_t *src = back + py * GFX_WIDTH + x;
+        volatile uint32_t *dst = screen + py * GFX_WIDTH + x;
+        __asm__ volatile("rep movsl" : "+D"(dst), "+S"(src), "+c"(n) : : "memory");
+    }
 
     cursor_x = cx;
     cursor_y = cy;
     draw_cursor();
+}
+
+/* the whole screen, all 3.6 mb of it. */
+void gfx_present(int cx, int cy)
+{
+    gfx_present_rect(0, 0, GFX_WIDTH, GFX_HEIGHT, cx, cy);
 }
