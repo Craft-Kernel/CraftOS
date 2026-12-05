@@ -11,7 +11,7 @@ struct image {
 };
 
 /*
- * decodes a cimg file (tools/img2cimg.py has the format) into memory from
+ * decodes a cimg file (tools/assets/img2cimg.py has the format) into memory from
  * kmalloc. it gives back null if the file's missing, isn't a cimg, or there's
  * no memory left.
  */

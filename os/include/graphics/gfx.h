@@ -2,14 +2,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define GFX_WIDTH  640
-#define GFX_HEIGHT 480
+#define GFX_WIDTH  1280
+#define GFX_HEIGHT 720
 
 #define FONT_W 8
 #define FONT_H 16
 
 /*
- * a 640x480 screen with 32 bits per pixel. everything is drawn into a back
+ * a 1280x720 screen with 32 bits per pixel. everything is drawn into a back
  * buffer in ordinary memory first, and gfx_present() copies the finished
  * picture to the screen in one go, so nothing ever flickers. the mouse
  * pointer is drawn straight onto the screen on top, so moving it doesn't need
@@ -30,6 +30,13 @@ bool gfx_active(void);
 /* keeps all drawing inside a rectangle until gfx_unclip(). */
 void gfx_clip(int x, int y, int w, int h);
 void gfx_unclip(void);
+
+/*
+ * an outer limit that every clip has to stay inside, for redrawing just one
+ * patch of the screen. gfx_unlimit() sets it back to the whole screen.
+ */
+void gfx_limit(int x, int y, int w, int h);
+void gfx_unlimit(void);
 
 void gfx_fill(int x, int y, int w, int h, uint32_t color);
 void gfx_rect(int x, int y, int w, int h, uint32_t color);
@@ -64,6 +71,11 @@ int gfx_font_width(const struct font *f, const char *s);
 
 enum { CURSOR_ARROW, CURSOR_RESIZE_H, CURSOR_RESIZE_V, CURSOR_RESIZE_D };
 
+/*
+ * copies the back buffer to the screen (or just one rectangle of it) and
+ * draws the pointer on top.
+ */
 void gfx_present(int cursor_x, int cursor_y);
+void gfx_present_rect(int x, int y, int w, int h, int cursor_x, int cursor_y);
 void gfx_move_cursor(int x, int y);
 void gfx_set_cursor(int shape);
